@@ -77,7 +77,7 @@ use strum::{IntoEnumIterator, VariantNames};
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, ContextMenu, ContextMenuEntry, Divider, ElevationIndex,
+    ButtonLike, Checkbox, ContextMenu, ContextMenuEntry, Disclosure, Divider, ElevationIndex,
     IndentGuideColors, KeyBinding, PopoverMenu, ProjectEmptyState, RenderedIndentGuide, ScrollAxes,
     Scrollbars, SplitButton, Tab, TintColor, Tooltip, WithScrollbar, prelude::*,
 };
@@ -170,6 +170,144 @@ struct GitPanelViewOptionsMenuState {
     sort_by: GitPanelSortBy,
     group_by: GitPanelGroupBy,
     tree_view: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RepositoryTreeSource {
+    id: RepositoryId,
+    work_directory_abs_path: Arc<Path>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RepositoryTreeRow {
+    id: RepositoryId,
+    parent_id: Option<RepositoryId>,
+    depth: usize,
+    has_children: bool,
+    expanded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepositoryTreeUpdateAction {
+    Fetch,
+    Pull,
+}
+
+impl RepositoryTreeUpdateAction {
+    fn for_branch(branch: Option<&Branch>) -> Self {
+        match branch.and_then(|branch| branch.upstream.as_ref()) {
+            Some(Upstream {
+                tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { behind, .. }),
+                ..
+            }) if *behind > 0 => Self::Pull,
+            _ => Self::Fetch,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetch",
+            Self::Pull => "Pull",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetch updates from remote",
+            Self::Pull => "Pull the current branch",
+        }
+    }
+}
+
+fn build_repository_tree_rows(
+    mut sources: Vec<RepositoryTreeSource>,
+    expanded_repositories: &HashMap<RepositoryId, bool>,
+) -> Vec<RepositoryTreeRow> {
+    sources.sort_by(|a, b| a.work_directory_abs_path.cmp(&b.work_directory_abs_path));
+
+    let mut parent_by_id = HashMap::<RepositoryId, Option<RepositoryId>>::default();
+    for source in &sources {
+        let parent = sources
+            .iter()
+            .filter(|candidate| candidate.id != source.id)
+            .filter(|candidate| {
+                candidate.work_directory_abs_path.as_ref()
+                    != source.work_directory_abs_path.as_ref()
+            })
+            .filter(|candidate| {
+                source
+                    .work_directory_abs_path
+                    .starts_with(candidate.work_directory_abs_path.as_ref())
+            })
+            .max_by_key(|candidate| candidate.work_directory_abs_path.as_os_str().len())
+            .map(|candidate| candidate.id);
+        parent_by_id.insert(source.id, parent);
+    }
+
+    let sources_by_id = sources
+        .iter()
+        .cloned()
+        .map(|source| (source.id, source))
+        .collect::<HashMap<_, _>>();
+    let mut children_by_parent = BTreeMap::<Option<RepositoryId>, Vec<RepositoryId>>::new();
+    for source in &sources {
+        let parent = parent_by_id.get(&source.id).copied().flatten();
+        children_by_parent
+            .entry(parent)
+            .or_default()
+            .push(source.id);
+    }
+
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            sources_by_id[a]
+                .work_directory_abs_path
+                .cmp(&sources_by_id[b].work_directory_abs_path)
+        });
+    }
+
+    fn push_rows(
+        parent_id: Option<RepositoryId>,
+        depth: usize,
+        children_by_parent: &BTreeMap<Option<RepositoryId>, Vec<RepositoryId>>,
+        expanded_repositories: &HashMap<RepositoryId, bool>,
+        rows: &mut Vec<RepositoryTreeRow>,
+    ) {
+        let Some(children) = children_by_parent.get(&parent_id) else {
+            return;
+        };
+
+        for id in children {
+            let has_children = children_by_parent.contains_key(&Some(*id));
+            let expanded = *expanded_repositories.get(id).unwrap_or(&true);
+            rows.push(RepositoryTreeRow {
+                id: *id,
+                parent_id,
+                depth,
+                has_children,
+                expanded,
+            });
+            if has_children && expanded {
+                push_rows(
+                    Some(*id),
+                    depth + 1,
+                    children_by_parent,
+                    expanded_repositories,
+                    rows,
+                );
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    push_rows(
+        None,
+        0,
+        &children_by_parent,
+        expanded_repositories,
+        &mut rows,
+    );
+    rows
 }
 
 fn git_panel_context_menu(
@@ -737,6 +875,8 @@ pub struct GitPanel {
     generate_commit_message_task: Option<Task<Option<()>>>,
     entries: Vec<GitListEntry>,
     view_mode: GitPanelViewMode,
+    repository_tree_open: bool,
+    repository_tree_expanded: HashMap<RepositoryId, bool>,
     tree_expanded_dirs: HashMap<RepoPath, bool>,
     entries_indices: HashMap<RepoPath, usize>,
     single_staged_entry: Option<GitStatusEntry>,
@@ -777,6 +917,7 @@ pub struct GitPanel {
     commit_history_shas: Option<Vec<Oid>>,
     focused_history_entry: Option<usize>,
     history_keyboard_nav: bool,
+    commit_history_subscribed_repo_id: Option<RepositoryId>,
     _repo_subscriptions: Vec<Subscription>,
 
     _settings_subscription: Subscription,
@@ -968,6 +1109,8 @@ impl GitPanel {
                 generate_commit_message_task: None,
                 entries: Vec::new(),
                 view_mode: GitPanelViewMode::from_settings(cx),
+                repository_tree_open: true,
+                repository_tree_expanded: HashMap::default(),
                 tree_expanded_dirs: HashMap::default(),
                 entries_indices: HashMap::default(),
                 focus_handle: cx.focus_handle(),
@@ -1006,6 +1149,7 @@ impl GitPanel {
                 commit_history_shas: None,
                 focused_history_entry: None,
                 history_keyboard_nav: false,
+                commit_history_subscribed_repo_id: None,
                 _repo_subscriptions: Vec::new(),
                 _settings_subscription,
                 git_access: GitAccess::Yes,
@@ -3057,16 +3201,15 @@ impl GitPanel {
         }));
     }
 
-    fn get_fetch_options(
+    fn get_fetch_options_for_repository(
         &self,
+        repo: Entity<Repository>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<FetchOptions>> {
-        let repo = self.active_repository.clone();
         let workspace = self.workspace.clone();
 
         cx.spawn_in(window, async move |_, cx| {
-            let repo = repo?;
             let remotes = repo
                 .update(cx, |repo, _| repo.get_remotes(None, false))
                 .await
@@ -3099,13 +3242,23 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        self.fetch_repository(repo, is_fetch_all, window, cx);
+    }
+
+    fn fetch_repository(
+        &mut self,
+        repo: Entity<Repository>,
+        is_fetch_all: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_push_and_pull(cx) {
             return;
         }
 
-        let Some(repo) = self.active_repository.clone() else {
-            return;
-        };
         telemetry::event!("Git Fetched");
         let askpass = self.askpass_delegate("git fetch", window, cx);
         let this = cx.weak_entity();
@@ -3113,7 +3266,7 @@ impl GitPanel {
         let fetch_options = if is_fetch_all {
             Task::ready(Some(FetchOptions::All))
         } else {
-            self.get_fetch_options(window, cx)
+            self.get_fetch_options_for_repository(repo.clone(), window, cx)
         };
 
         window
@@ -3242,18 +3395,28 @@ impl GitPanel {
     }
 
     pub(crate) fn pull(&mut self, rebase: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_push_and_pull(cx) {
-            return;
-        }
         let Some(repo) = self.active_repository.clone() else {
             return;
         };
+        self.pull_repository(repo, rebase, window, cx);
+    }
+
+    fn pull_repository(
+        &mut self,
+        repo: Entity<Repository>,
+        rebase: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_push_and_pull(cx) {
+            return;
+        }
         let Some(branch) = repo.read(cx).branch.as_ref() else {
             return;
         };
         telemetry::event!("Git Pulled");
         let branch = branch.clone();
-        let remote = self.get_remote(false, false, window, cx);
+        let remote = self.get_remote_for_repository(Some(repo.clone()), false, false, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let remote = match remote.await {
                 Ok(Some(remote)) => remote,
@@ -3515,7 +3678,23 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl Future<Output = anyhow::Result<Option<Remote>>> + use<> {
-        let repo = self.active_repository.clone();
+        self.get_remote_for_repository(
+            self.active_repository.clone(),
+            always_select,
+            is_push,
+            window,
+            cx,
+        )
+    }
+
+    fn get_remote_for_repository(
+        &self,
+        repo: Option<Entity<Repository>>,
+        always_select: bool,
+        is_push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = anyhow::Result<Option<Remote>>> + use<> {
         let workspace = self.workspace.clone();
         let mut cx = window.to_async(cx);
 
@@ -3899,7 +4078,15 @@ impl GitPanel {
             .as_ref()
             .and_then(|op| self.entry_by_path(&op.anchor));
 
-        self.active_repository = self.project.read(cx).active_repository(cx);
+        let active_repository = self.project.read(cx).active_repository(cx);
+        let active_repository_changed = self.active_repository != active_repository;
+        self.active_repository = active_repository;
+        if active_repository_changed {
+            self.commit_history_shas.take();
+            self.focused_history_entry = None;
+            self.commit_history_subscribed_repo_id = None;
+            self._repo_subscriptions.clear();
+        }
         self.entries.clear();
         self.entries_indices.clear();
         self.single_staged_entry.take();
@@ -3955,11 +4142,19 @@ impl GitPanel {
         let mut max_width_estimate = 0usize;
         let mut max_width_item_index = None;
 
-        let Some(repo) = self.active_repository.as_ref() else {
+        let Some(repo) = self.active_repository.clone() else {
             // Just clear entries if no repository is active.
             cx.notify();
             return;
         };
+
+        if active_repository_changed {
+            self.preload_commit_history(cx);
+            if self.active_tab == GitPanelTab::History {
+                self.focused_history_entry = Some(0);
+                self.load_commit_history(cx);
+            }
+        }
 
         let repo = repo.read(cx);
 
@@ -4834,6 +5029,526 @@ impl GitPanel {
         )
     }
 
+    fn repository_tree_entries(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (
+        Vec<RepositoryTreeRow>,
+        HashMap<RepositoryId, Entity<Repository>>,
+    ) {
+        let git_store = self.project.read(cx).git_store().clone();
+        let repositories = git_store.read(cx).repositories().clone();
+        let sources = repositories
+            .iter()
+            .map(|(id, repo)| RepositoryTreeSource {
+                id: *id,
+                work_directory_abs_path: repo.read(cx).work_directory_abs_path.clone(),
+            })
+            .collect();
+
+        (
+            build_repository_tree_rows(sources, &self.repository_tree_expanded),
+            repositories,
+        )
+    }
+
+    fn activate_repository(
+        &mut self,
+        repo: Entity<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_repository = Some(repo.clone());
+        repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        self.schedule_update(window, cx);
+    }
+
+    fn render_repository_tree(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (rows, repositories) = self.repository_tree_entries(cx);
+        let repository_count = repositories.len();
+        if repository_count <= 1 {
+            return None;
+        }
+
+        let is_open = self.repository_tree_open;
+        let toggle_repository_tree: Arc<dyn Fn(&ClickEvent, &mut Window, &mut App)> = {
+            let git_panel = cx.weak_entity();
+            Arc::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                git_panel
+                    .update(cx, |git_panel, cx| {
+                        git_panel.repository_tree_open = !git_panel.repository_tree_open;
+                        cx.notify();
+                    })
+                    .ok();
+            })
+        };
+
+        Some(
+            v_flex()
+                .id("repository-tree")
+                .flex_none()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border.opacity(0.6))
+                .child(
+                    h_flex()
+                        .h_7()
+                        .px_2()
+                        .gap_1()
+                        .child(
+                            Disclosure::new("repository-tree-disclosure", is_open)
+                                .on_toggle_expanded(toggle_repository_tree.clone())
+                                .tooltip(move |_, cx| {
+                                    Tooltip::simple(
+                                        if is_open {
+                                            "Collapse Repositories"
+                                        } else {
+                                            "Expand Repositories"
+                                        },
+                                        cx,
+                                    )
+                                }),
+                        )
+                        .child(
+                            ButtonLike::new("repository-tree-header-button")
+                                .size(ButtonSize::None)
+                                .style(ButtonStyle::Transparent)
+                                .full_width()
+                                .aria_label("Toggle Repositories")
+                                .aria_expanded(is_open)
+                                .on_click({
+                                    let toggle_repository_tree = toggle_repository_tree.clone();
+                                    move |event, window, cx| {
+                                        toggle_repository_tree(event, window, cx)
+                                    }
+                                })
+                                .child(
+                                    h_flex()
+                                        .h_7()
+                                        .w_full()
+                                        .justify_between()
+                                        .child(
+                                            Label::new("Repositories")
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            Label::new(repository_count.to_string())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        ),
+                                ),
+                        ),
+                )
+                .when(is_open, |this| {
+                    this.children(rows.into_iter().filter_map(|row| {
+                        let repo = repositories.get(&row.id)?.clone();
+                        Some(self.render_repository_tree_entry(row, repo, window, cx))
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_repository_tree_entry(
+        &self,
+        row: RepositoryTreeRow,
+        repo: Entity<Repository>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const MAX_SHORT_SHA_LEN: usize = 8;
+        const BRANCH_ACTION_WIDTH: f32 = 88.0;
+        const UPDATE_ACTION_WIDTH: f32 = 56.0;
+        const MENU_ACTION_WIDTH: f32 = 24.0;
+        const ACTION_GAP_WIDTH: f32 = 3.0;
+        const ACTIONS_RESERVED_WIDTH: f32 =
+            BRANCH_ACTION_WIDTH + UPDATE_ACTION_WIDTH + MENU_ACTION_WIDTH + ACTION_GAP_WIDTH * 2.0;
+
+        let (display_name, branch_name, status_count, update_action, is_detached) = {
+            let repo = repo.read(cx);
+            let branch_name = repo
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_owned())
+                .or_else(|| {
+                    repo.head_commit.as_ref().map(|commit| {
+                        commit
+                            .sha
+                            .chars()
+                            .take(MAX_SHORT_SHA_LEN)
+                            .collect::<String>()
+                    })
+                })
+                .unwrap_or_else(|| "No Branch".to_owned());
+            let update_action = RepositoryTreeUpdateAction::for_branch(repo.branch.as_ref());
+            (
+                repo.display_name(),
+                branch_name,
+                repo.status_summary().count,
+                update_action,
+                repo.branch.is_none() && repo.head_commit.is_some(),
+            )
+        };
+        let is_active = self
+            .active_repository
+            .as_ref()
+            .is_some_and(|active| active == &repo);
+        let has_write_access = self.has_write_access(cx);
+        let can_remote = self.can_push_and_pull(cx);
+        let row_id = row.id;
+        let row_indent = row.depth as f32 * TREE_INDENT;
+
+        let git_panel = cx.weak_entity();
+        let toggle: Arc<dyn Fn(&ClickEvent, &mut Window, &mut App)> = {
+            let git_panel = git_panel.clone();
+            Arc::new(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                git_panel
+                    .update(cx, move |git_panel, cx| {
+                        let current = git_panel
+                            .repository_tree_expanded
+                            .get(&row_id)
+                            .copied()
+                            .unwrap_or(true);
+                        git_panel.repository_tree_expanded.insert(row_id, !current);
+                        cx.notify();
+                    })
+                    .ok();
+            })
+        };
+
+        let activate_repo = {
+            let git_panel = git_panel.clone();
+            let repo = repo.clone();
+            move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                git_panel
+                    .update(cx, |git_panel, cx| {
+                        git_panel.activate_repository(repo.clone(), window, cx);
+                    })
+                    .ok();
+            }
+        };
+
+        let branch_selector = {
+            let workspace = self.workspace.clone();
+            let repo = repo.clone();
+            PopoverMenu::new(ElementId::Name(
+                format!("repository-tree-branch-{}", row_id.0).into(),
+            ))
+            .menu(move |window, cx| {
+                Some(branch_picker::popover(
+                    workspace.clone(),
+                    false,
+                    Some(repo.clone()),
+                    window,
+                    cx,
+                ))
+            })
+            .trigger_with_tooltip(
+                Button::new(
+                    ElementId::Name(format!("repository-tree-branch-button-{}", row_id.0).into()),
+                    branch_name.clone(),
+                )
+                .size(ButtonSize::None)
+                .width(px(BRANCH_ACTION_WIDTH))
+                .label_size(LabelSize::Small)
+                .truncate(true)
+                .color(Color::Muted)
+                .start_icon(
+                    Icon::new(IconName::GitBranch)
+                        .size(IconSize::XSmall)
+                        .color(if is_detached {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        }),
+                ),
+                move |_, cx| {
+                    Tooltip::with_meta(
+                        "Switch Branch",
+                        Some(&zed_actions::git::Switch),
+                        branch_name.clone(),
+                        cx,
+                    )
+                },
+            )
+            .anchor(Anchor::BottomLeft)
+            .offset(gpui::Point {
+                x: px(0.0),
+                y: px(-2.0),
+            })
+            .into_any_element()
+        };
+
+        let update_button = {
+            let git_panel = git_panel.clone();
+            let repo = repo.clone();
+            Button::new(
+                ElementId::Name(format!("repository-tree-update-{}", row_id.0).into()),
+                update_action.label(),
+            )
+            .size(ButtonSize::None)
+            .width(px(UPDATE_ACTION_WIDTH))
+            .label_size(LabelSize::Small)
+            .color(Color::Muted)
+            .start_icon(
+                Icon::new(IconName::ArrowCircle)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .disabled(!can_remote || !has_write_access)
+            .tooltip(move |_, cx| Tooltip::simple(update_action.tooltip(), cx))
+            .on_click(move |_, window, cx| {
+                git_panel
+                    .update(cx, |git_panel, cx| match update_action {
+                        RepositoryTreeUpdateAction::Fetch => {
+                            git_panel.fetch_repository(repo.clone(), true, window, cx)
+                        }
+                        RepositoryTreeUpdateAction::Pull => {
+                            git_panel.pull_repository(repo.clone(), false, window, cx)
+                        }
+                    })
+                    .ok();
+            })
+            .into_any_element()
+        };
+
+        let more_menu = {
+            let git_panel = git_panel.clone();
+            let repo = repo.clone();
+            PopoverMenu::new(ElementId::Name(
+                format!("repository-tree-menu-{}", row_id.0).into(),
+            ))
+            .trigger(
+                IconButton::new(
+                    ElementId::Name(format!("repository-tree-menu-button-{}", row_id.0).into()),
+                    IconName::Ellipsis,
+                )
+                .shape(ui::IconButtonShape::Square)
+                .width(px(MENU_ACTION_WIDTH))
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(|_, cx| Tooltip::simple("Repository Actions", cx)),
+            )
+            .menu(move |window, cx| {
+                let repo_for_activate = repo.clone();
+                let repo_for_fetch = repo.clone();
+                let repo_for_pull = repo.clone();
+                let repo_for_rebase = repo.clone();
+                let git_panel_for_activate = git_panel.clone();
+                let git_panel_for_fetch = git_panel.clone();
+                let git_panel_for_pull = git_panel.clone();
+                let git_panel_for_rebase = git_panel.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.item(
+                        ContextMenuEntry::new("Set as Active Repository")
+                            .toggle(IconPosition::Start, is_active)
+                            .handler({
+                                let repo = repo_for_activate.clone();
+                                let git_panel = git_panel_for_activate.clone();
+                                move |window, cx| {
+                                    git_panel
+                                        .update(cx, |git_panel, cx| {
+                                            git_panel.activate_repository(repo.clone(), window, cx);
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        ContextMenuEntry::new("Fetch")
+                            .icon(IconName::ArrowCircle)
+                            .disabled(!can_remote || !has_write_access)
+                            .handler({
+                                let repo = repo_for_fetch.clone();
+                                let git_panel = git_panel_for_fetch.clone();
+                                move |window, cx| {
+                                    git_panel
+                                        .update(cx, |git_panel, cx| {
+                                            git_panel.fetch_repository(
+                                                repo.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    )
+                    .item(
+                        ContextMenuEntry::new("Pull")
+                            .icon(IconName::ArrowDown)
+                            .disabled(!can_remote || !has_write_access)
+                            .handler({
+                                let repo = repo_for_pull.clone();
+                                let git_panel = git_panel_for_pull.clone();
+                                move |window, cx| {
+                                    git_panel
+                                        .update(cx, |git_panel, cx| {
+                                            git_panel.pull_repository(
+                                                repo.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    )
+                    .item(
+                        ContextMenuEntry::new("Pull (Rebase)")
+                            .icon(IconName::ArrowDown)
+                            .disabled(!can_remote || !has_write_access)
+                            .handler({
+                                let repo = repo_for_rebase.clone();
+                                let git_panel = git_panel_for_rebase.clone();
+                                move |window, cx| {
+                                    git_panel
+                                        .update(cx, |git_panel, cx| {
+                                            git_panel.pull_repository(
+                                                repo.clone(),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                }
+                            }),
+                    )
+                }))
+            })
+            .anchor(Anchor::BottomRight)
+            .into_any_element()
+        };
+
+        let row_actions = h_flex()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(ACTIONS_RESERVED_WIDTH))
+            .gap(px(ACTION_GAP_WIDTH))
+            .justify_end()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w(px(BRANCH_ACTION_WIDTH))
+                    .overflow_hidden()
+                    .child(branch_selector),
+            )
+            .child(
+                h_flex()
+                    .w(px(UPDATE_ACTION_WIDTH))
+                    .overflow_hidden()
+                    .child(update_button),
+            )
+            .child(
+                h_flex()
+                    .w(px(MENU_ACTION_WIDTH))
+                    .justify_center()
+                    .child(more_menu),
+            );
+
+        let row_label = h_flex()
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .pr(px(ACTIONS_RESERVED_WIDTH))
+            .pl(px(row_indent))
+            .gap_1()
+            .child(
+                Icon::new(IconName::GitBranch)
+                    .size(IconSize::Small)
+                    .color(if is_active {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+            )
+            .child(
+                Label::new(display_name)
+                    .single_line()
+                    .truncate()
+                    .color(if is_active {
+                        Color::Accent
+                    } else {
+                        Color::Default
+                    }),
+            )
+            .when(status_count > 0, |this| {
+                this.child(
+                    Label::new(status_count.to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .when(is_active, |this| {
+                this.child(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::XSmall)
+                        .color(Color::Accent),
+                )
+            });
+
+        let row_content = h_flex()
+            .relative()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .child(row_label)
+            .child(row_actions);
+
+        h_flex()
+            .id(ElementId::Name(
+                format!("repository-tree-row-{}", row_id.0).into(),
+            ))
+            .w_full()
+            .relative()
+            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+            .active(|style| style.bg(cx.theme().colors().ghost_element_active))
+            .when(is_active, |this| {
+                this.bg(cx.theme().colors().ghost_element_selected)
+            })
+            .child(
+                h_flex()
+                    .group("repository_tree_row")
+                    .relative()
+                    .h_6()
+                    .w_full()
+                    .px(DynamicSpacing::Base06.rems(cx))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, activate_repo)
+                    .when(row.has_children, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .absolute()
+                                .left(px(row_indent - TREE_INDENT))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Disclosure::new(
+                                        ElementId::Name(
+                                            format!("repository-tree-toggle-{}", row_id.0).into(),
+                                        ),
+                                        row.expanded,
+                                    )
+                                    .on_toggle_expanded(toggle.clone()),
+                                ),
+                        )
+                    })
+                    .child(row_content),
+            )
+            .into_any_element()
+    }
+
     fn render_changes_header(
         &self,
         _window: &mut Window,
@@ -5528,6 +6243,7 @@ impl GitPanel {
                 self.focus_handle.focus(window, cx);
                 self.commit_history_shas.take();
                 self.focused_history_entry = None;
+                self.commit_history_subscribed_repo_id = None;
                 self._repo_subscriptions.clear();
             }
         }
@@ -5556,8 +6272,18 @@ impl GitPanel {
 
     fn load_commit_history(&mut self, cx: &mut Context<Self>) {
         let Some(active_repository) = self.active_repository.as_ref() else {
+            self.commit_history_shas.take();
+            self.focused_history_entry = None;
+            self.commit_history_subscribed_repo_id = None;
+            self._repo_subscriptions.clear();
             return;
         };
+
+        let active_repo_id = active_repository.read(cx).id;
+        if self.commit_history_subscribed_repo_id != Some(active_repo_id) {
+            self.commit_history_subscribed_repo_id = None;
+            self._repo_subscriptions.clear();
+        }
 
         if self._repo_subscriptions.is_empty() {
             self._repo_subscriptions.push(cx.subscribe(
@@ -5574,6 +6300,7 @@ impl GitPanel {
                 .push(cx.observe(active_repository, |_this, _repo, cx| {
                     cx.notify();
                 }));
+            self.commit_history_subscribed_repo_id = Some(active_repo_id);
         }
 
         self.fetch_commit_history_shas(cx);
@@ -7055,6 +7782,9 @@ impl Render for GitPanel {
                     .when(!self.commit_editor_expanded, |this| {
                         this.child(self.render_tab_bar(cx))
                     })
+                    .when(!self.commit_editor_expanded, |this| {
+                        this.children(self.render_repository_tree(window, cx))
+                    })
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
@@ -7819,6 +8549,102 @@ mod tests {
     use workspace::MultiWorkspace;
 
     use super::*;
+
+    fn repository_tree_source(id: u64, path: &str) -> RepositoryTreeSource {
+        RepositoryTreeSource {
+            id: RepositoryId(id),
+            work_directory_abs_path: std::path::PathBuf::from(path).into(),
+        }
+    }
+
+    #[test]
+    fn test_build_repository_tree_rows_nests_repositories_by_path() {
+        let rows = build_repository_tree_rows(
+            vec![
+                repository_tree_source(1, "/project"),
+                repository_tree_source(2, "/project/vendor/a"),
+                repository_tree_source(3, "/project/vendor/a/nested"),
+                repository_tree_source(4, "/project/tools/b"),
+                repository_tree_source(5, "/other"),
+            ],
+            &HashMap::default(),
+        );
+
+        pretty_assertions::assert_eq!(
+            rows,
+            vec![
+                RepositoryTreeRow {
+                    id: RepositoryId(5),
+                    parent_id: None,
+                    depth: 0,
+                    has_children: false,
+                    expanded: true,
+                },
+                RepositoryTreeRow {
+                    id: RepositoryId(1),
+                    parent_id: None,
+                    depth: 0,
+                    has_children: true,
+                    expanded: true,
+                },
+                RepositoryTreeRow {
+                    id: RepositoryId(4),
+                    parent_id: Some(RepositoryId(1)),
+                    depth: 1,
+                    has_children: false,
+                    expanded: true,
+                },
+                RepositoryTreeRow {
+                    id: RepositoryId(2),
+                    parent_id: Some(RepositoryId(1)),
+                    depth: 1,
+                    has_children: true,
+                    expanded: true,
+                },
+                RepositoryTreeRow {
+                    id: RepositoryId(3),
+                    parent_id: Some(RepositoryId(2)),
+                    depth: 2,
+                    has_children: false,
+                    expanded: true,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_build_repository_tree_rows_hides_collapsed_descendants() {
+        let mut expanded = HashMap::default();
+        expanded.insert(RepositoryId(2), false);
+        let rows = build_repository_tree_rows(
+            vec![
+                repository_tree_source(1, "/project"),
+                repository_tree_source(2, "/project/vendor/a"),
+                repository_tree_source(3, "/project/vendor/a/nested"),
+            ],
+            &expanded,
+        );
+
+        pretty_assertions::assert_eq!(
+            rows,
+            vec![
+                RepositoryTreeRow {
+                    id: RepositoryId(1),
+                    parent_id: None,
+                    depth: 0,
+                    has_children: true,
+                    expanded: true,
+                },
+                RepositoryTreeRow {
+                    id: RepositoryId(2),
+                    parent_id: Some(RepositoryId(1)),
+                    depth: 1,
+                    has_children: true,
+                    expanded: false,
+                },
+            ],
+        );
+    }
 
     fn init_test(cx: &mut gpui::TestAppContext) {
         zlog::init_test();

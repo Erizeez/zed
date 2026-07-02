@@ -19,6 +19,18 @@ In the panel you can see the state of your project at a glance: which repository
 
 Zed monitors your repository so that changes you make on the command line are instantly reflected.
 
+### Repository Tree
+
+When a project contains multiple Git repositories, the Git Panel shows a repository tree above the Changes and History tabs. Nested repositories, including initialized submodules that Zed detects as Git repositories, appear below their parent repository.
+
+The Repositories section can be collapsed when you want more room for the Changes or History content.
+
+Select a repository row to make it the active repository for the Git Panel. Selecting the root repository switches the panel back to the project root repository.
+
+Each row includes the repository's current branch, an update action, and an overflow menu. Use the branch control to switch branches for that repository. Use the update action to fetch remote changes, or to pull when the current branch is behind its upstream. The overflow menu includes actions for activating the repository, fetching, pulling, and pulling with rebase.
+
+For submodules, pulling a submodule updates that submodule checkout. If the checked-out submodule commit differs from the commit recorded by the parent repository, the parent repository can show the submodule pointer as a change.
+
 ### Configuration
 
 Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to customize Git behavior. Settings are spread across two pages:

@@ -67,6 +67,10 @@ fn parse_timestamp(text: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn format_timestamp(timestamp: DateTime<Utc>) -> String {
+    timestamp.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
 fn contains_wsl_path(paths: &PathList) -> bool {
     cfg!(windows)
         && paths
@@ -1645,6 +1649,42 @@ impl WorkspaceDb {
         .await;
     }
 
+    pub async fn import_recent_workspaces(
+        &self,
+        workspaces: Vec<RecentWorkspaceImport>,
+    ) -> Result<Vec<WorkspaceId>> {
+        let mut imported_ids = Vec::with_capacity(workspaces.len());
+
+        for workspace in workspaces {
+            let workspace_id = self.next_id().await?;
+            self.save_workspace(SerializedWorkspace {
+                id: workspace_id,
+                location: workspace.location,
+                paths: workspace.paths,
+                identity_paths: workspace.identity_paths,
+                center_group: SerializedPaneGroup::Pane(SerializedPane::default()),
+                window_bounds: None,
+                centered_layout: false,
+                display: None,
+                docks: DockStructure::default(),
+                session_id: None,
+                bookmarks: BTreeMap::default(),
+                breakpoints: BTreeMap::default(),
+                user_toolchains: BTreeMap::default(),
+                window_id: None,
+            })
+            .await;
+
+            if let Some(timestamp) = workspace.timestamp {
+                self.set_timestamp(workspace_id, format_timestamp(timestamp))
+                    .await?;
+            }
+            imported_ids.push(workspace_id);
+        }
+
+        Ok(imported_ids)
+    }
+
     pub(crate) async fn get_or_create_remote_connection(
         &self,
         options: RemoteConnectionOptions,
@@ -2421,6 +2461,14 @@ impl WorkspaceDb {
         }
     }
 
+    query! {
+        pub async fn set_timestamp(workspace_id: WorkspaceId, timestamp: String) -> Result<()> {
+            UPDATE workspaces
+            SET timestamp = ?2
+            WHERE workspace_id = ?1
+        }
+    }
+
     #[cfg(test)]
     query! {
         pub(crate) async fn set_timestamp_for_tests(workspace_id: WorkspaceId, timestamp: String) -> Result<()> {
@@ -2663,6 +2711,14 @@ pub struct RecentWorkspace {
     pub paths: PathList,
     pub identity_paths: PathList,
     pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecentWorkspaceImport {
+    pub location: SerializedWorkspaceLocation,
+    pub paths: PathList,
+    pub identity_paths: Option<PathList>,
+    pub timestamp: Option<DateTime<Utc>>,
 }
 
 impl RecentWorkspace {
@@ -5439,6 +5495,61 @@ mod tests {
             &[PathBuf::from("/repo/feature-a")]
         );
         assert_eq!(recents[0].identity_paths.paths(), &[PathBuf::from("/repo")]);
+    }
+
+    #[gpui::test]
+    async fn test_import_recent_workspaces(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_import_recent_workspaces").await;
+
+        fs.insert_tree("/imported-local", json!({})).await;
+
+        let imported_ids = db
+            .import_recent_workspaces(vec![
+                RecentWorkspaceImport {
+                    location: SerializedWorkspaceLocation::Local,
+                    paths: PathList::new(&["/imported-local"]),
+                    identity_paths: None,
+                    timestamp: Some(parse_timestamp("2024-01-01 00:00:00")),
+                },
+                RecentWorkspaceImport {
+                    location: SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(
+                        SshConnectionOptions {
+                            host: "example.com".into(),
+                            ..Default::default()
+                        },
+                    )),
+                    paths: PathList::new(&["/repo"]),
+                    identity_paths: Some(PathList::new(&["/repo-root"])),
+                    timestamp: Some(parse_timestamp("2024-01-02 00:00:00")),
+                },
+            ])
+            .await
+            .unwrap();
+
+        let recents = db.recent_project_workspaces(fs.as_ref()).await.unwrap();
+
+        assert_eq!(imported_ids.len(), 2);
+        assert_eq!(recents.len(), 2);
+        assert_eq!(
+            recents[0].location,
+            SerializedWorkspaceLocation::Remote(RemoteConnectionOptions::Ssh(
+                SshConnectionOptions {
+                    host: "example.com".into(),
+                    ..Default::default()
+                },
+            ))
+        );
+        assert_eq!(recents[0].paths.paths(), &[PathBuf::from("/repo")]);
+        assert_eq!(
+            recents[0].identity_paths.paths(),
+            &[PathBuf::from("/repo-root")]
+        );
+        assert_eq!(recents[1].location, SerializedWorkspaceLocation::Local);
+        assert_eq!(
+            recents[1].paths.paths(),
+            &[PathBuf::from("/imported-local")]
+        );
     }
 
     #[gpui::test]

@@ -650,6 +650,36 @@ pub struct OpenRemote {
     pub create_new_window: Option<bool>,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Deserialize, Default, JsonSchema, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VsCodeHistorySyncMode {
+    Import,
+    Export,
+    #[default]
+    Sync,
+}
+
+/// Syncs recent project history with VS Code.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct SyncVsCodeHistory {
+    #[serde(default)]
+    pub mode: Option<VsCodeHistorySyncMode>,
+}
+
+/// Imports recent project history from VS Code.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct ImportVsCodeHistory;
+
+/// Exports recent project history to VS Code.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct ExportVsCodeHistory;
+
 /// Opens the dev container connection modal.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

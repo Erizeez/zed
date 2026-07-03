@@ -4,6 +4,7 @@ mod remote_connections;
 mod remote_servers;
 pub mod sidebar_recent_projects;
 mod ssh_config;
+mod vscode_history_sync;
 
 use std::{
     path::{Path, PathBuf},
@@ -501,6 +502,7 @@ pub fn init(cx: &mut App) {
             })
         });
     });
+    vscode_history_sync::init(cx);
 
     cx.observe_new(DisconnectedOverlay::register).detach();
 

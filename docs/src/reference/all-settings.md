@@ -2783,6 +2783,64 @@ Run the {#action icon_theme_selector::Toggle} action in the command palette to s
 }
 ```
 
+## Markdown Preview
+
+- Description: Settings for Markdown Preview functionality.
+- Setting: `markdown_preview`
+- Default:
+
+```json [settings]
+{
+  "markdown_preview": {
+    "default_open_mode": "source",
+    "limit_content_width": true,
+    "max_width": 800
+  }
+}
+```
+
+**Options**
+
+### Default Open Mode
+
+- Description: Default open mode for Markdown files in the Project and Git panels.
+- Setting: `default_open_mode`
+- Default: `"source"`
+
+**Options**
+
+1. Open Markdown files in a source editor:
+
+```json [settings]
+{
+  "markdown_preview": {
+    "default_open_mode": "source"
+  }
+}
+```
+
+2. Open Markdown files in Markdown Preview:
+
+```json [settings]
+{
+  "markdown_preview": {
+    "default_open_mode": "preview"
+  }
+}
+```
+
+### Limit Content Width
+
+- Description: Whether to limit the width of rendered Markdown Preview content.
+- Setting: `limit_content_width`
+- Default: `true`
+
+### Max Width
+
+- Description: Maximum rendered content width in pixels when `limit_content_width` is enabled.
+- Setting: `max_width`
+- Default: `800`
+
 ## Inlay hints
 
 - Description: Configuration for displaying extra text with hints in the editor.
@@ -3266,7 +3324,7 @@ Examples:
 
 - Description:
   Preview tabs allow you to open files in preview mode, where they close automatically when you switch to another file unless you explicitly pin them. This is useful for quickly viewing files without cluttering your workspace. Preview tabs display their file names in italics. \
-   There are several ways to convert a preview tab into a regular tab:
+  There are several ways to convert a preview tab into a regular tab:
 
   - Double-clicking on the file
   - Double-clicking on the tab header

@@ -224,6 +224,71 @@ impl MarkdownPreviewView {
         )
     }
 
+    pub fn open_path(
+        workspace: &mut Workspace,
+        project_path: ProjectPath,
+        to_side: bool,
+        focus_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<Result<()>> {
+        let project = workspace.project().clone();
+        let open_buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
+
+        cx.spawn_in(window, async move |workspace, cx| {
+            let buffer = open_buffer.await?;
+            workspace.update_in(cx, |workspace, window, cx| {
+                let editor =
+                    cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+                anyhow::ensure!(
+                    Self::is_markdown_file(&editor, cx),
+                    "file is not a Markdown file"
+                );
+
+                let view = Self::create_markdown_view(workspace, editor.clone(), window, cx);
+                let pane = if to_side {
+                    workspace
+                        .find_pane_in_direction(workspace::SplitDirection::Right, cx)
+                        .unwrap_or_else(|| {
+                            workspace.split_pane(
+                                workspace.active_pane().clone(),
+                                workspace::SplitDirection::Right,
+                                window,
+                                cx,
+                            )
+                        })
+                } else {
+                    workspace.active_pane().clone()
+                };
+                let activate_pane = !to_side || focus_preview;
+                pane.update(cx, |pane, cx| {
+                    if let Some(existing_view_idx) =
+                        Self::find_existing_independent_preview_item_idx(pane, &editor, cx)
+                    {
+                        pane.activate_item(
+                            existing_view_idx,
+                            activate_pane,
+                            focus_preview,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        pane.add_item(
+                            Box::new(view.clone()),
+                            activate_pane,
+                            focus_preview,
+                            None,
+                            window,
+                            cx,
+                        )
+                    }
+                });
+                cx.notify();
+                Ok(())
+            })?
+        })
+    }
+
     fn create_following_markdown_view(
         workspace: &mut Workspace,
         editor: Entity<Editor>,

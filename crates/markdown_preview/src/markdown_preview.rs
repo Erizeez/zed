@@ -1,4 +1,5 @@
 use gpui::{App, actions};
+use util::rel_path::RelPath;
 use workspace::Workspace;
 
 pub mod markdown_preview_settings;
@@ -7,6 +8,8 @@ pub mod markdown_preview_view;
 pub use zed_actions::preview::markdown::{OpenPreview, OpenPreviewToTheSide};
 
 use crate::markdown_preview_view::MarkdownPreviewView;
+
+const MARKDOWN_PATH_SUFFIXES: &[&str] = &["md", "mdx", "mdwn", "mdc", "markdown"];
 
 actions!(
     markdown,
@@ -44,4 +47,33 @@ pub fn init(cx: &mut App) {
         markdown_preview_view::MarkdownPreviewView::register(workspace, window, cx);
     })
     .detach();
+}
+
+pub fn is_markdown_path(path: &RelPath) -> bool {
+    path.extension().is_some_and(|extension| {
+        MARKDOWN_PATH_SUFFIXES
+            .iter()
+            .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_markdown_paths() {
+        for path in [
+            "README.md",
+            "docs/guide.MD",
+            "notes.mdx",
+            "agent.mdc",
+            "archive.mdwn",
+            "longform.markdown",
+        ] {
+            assert!(is_markdown_path(RelPath::unix(path).unwrap()));
+        }
+
+        assert!(!is_markdown_path(RelPath::unix("src/main.rs").unwrap()));
+    }
 }

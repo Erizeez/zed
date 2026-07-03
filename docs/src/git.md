@@ -156,6 +156,11 @@ Entries can be staged using each individual entry's checkbox. All changes can be
 
 To open a changed file in the editor without a diff view, right-click on the file in the Git Panel and select **View File**. Use **Open Diff** ({#kb menu::Confirm}) or **Open Diff (File)** to review changes in a diff view instead.
 
+Markdown files also include **Open Markdown Preview** in the right-click menu.
+When `markdown_preview.default_open_mode` is `"preview"`, clicking a non-deleted
+Markdown file in the Git Panel opens Markdown Preview by default, while the
+secondary click still opens the project diff.
+
 <!-- Add media -->
 
 ## Committing

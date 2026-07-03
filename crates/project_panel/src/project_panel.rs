@@ -30,6 +30,10 @@ use gpui::{
     point, px, size, transparent_white, uniform_list,
 };
 use language::DiagnosticSeverity;
+use markdown_preview::{
+    is_markdown_path, markdown_preview_settings::MarkdownPreviewSettings,
+    markdown_preview_view::MarkdownPreviewView,
+};
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use notifications::status_toast::StatusToast;
 use project::{
@@ -43,8 +47,8 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, Settings, SettingsStore, ShowDiagnostics, ShowIndentGuides,
-    update_settings_file,
+    DockSide, MarkdownDefaultOpenMode, ProjectPanelEntrySpacing, Settings, SettingsStore,
+    ShowDiagnostics, ShowIndentGuides, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::{
@@ -582,6 +586,11 @@ pub enum Event {
         focus_opened_item: bool,
         allow_preview: bool,
     },
+    OpenedMarkdownPreview {
+        entry_id: ProjectEntryId,
+        focus_preview: bool,
+        to_side: bool,
+    },
     SplitEntry {
         entry_id: ProjectEntryId,
         allow_preview: bool,
@@ -966,6 +975,59 @@ impl ProjectPanel {
                                 .detach_and_log_err(cx);
                         }
                 }
+                &Event::OpenedMarkdownPreview {
+                    entry_id,
+                    focus_preview,
+                    to_side,
+                } => {
+                    if let Some(worktree) = project.read(cx).worktree_for_entry(entry_id, cx)
+                        && let Some(entry) = worktree.read(cx).entry_for_id(entry_id) {
+                            let file_path = entry.path.clone();
+                            let worktree_id = worktree.read(cx).id();
+                            let entry_id = entry.id;
+                            let is_via_ssh = project.read(cx).is_via_remote_server();
+
+                            MarkdownPreviewView::open_path(
+                                workspace,
+                                ProjectPath {
+                                    worktree_id,
+                                    path: file_path.clone(),
+                                },
+                                to_side,
+                                focus_preview,
+                                window,
+                                cx,
+                            )
+                            .detach_and_prompt_err("Failed to open Markdown preview", window, cx, move |e, _, _| {
+                                match e.error_code() {
+                                    ErrorCode::Disconnected => if is_via_ssh {
+                                        Some("Disconnected from SSH host".to_string())
+                                    } else {
+                                        Some("Disconnected from remote project".to_string())
+                                    },
+                                    ErrorCode::UnsharedItem => Some(format!(
+                                        "{} is not shared by the host. This could be because it has been marked as `private`",
+                                        file_path.display(path_style)
+                                    )),
+                                    ErrorCode::Internal if e.to_string().contains("File is too large to load") => Some(e.to_string()),
+                                    _ => None,
+                                }
+                            });
+
+                            if let Some(project_panel) = project_panel.upgrade() {
+                                project_panel.update(cx, |project_panel, _| {
+                                    let entry = SelectedEntry { worktree_id, entry_id };
+                                    project_panel.marked_entries.clear();
+                                    project_panel.marked_entries.push(entry);
+                                    project_panel.selection = Some(entry);
+                                });
+                                if !focus_preview {
+                                    let focus_handle = project_panel.read(cx).focus_handle.clone();
+                                    window.focus(&focus_handle, cx);
+                                }
+                            }
+                        }
+                }
 
                 _ => {}
             }
@@ -1098,6 +1160,7 @@ impl ProjectPanel {
                 && (cfg!(target_os = "windows")
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
+            let is_markdown_file = !is_dir && is_markdown_path(&entry.path);
 
             let (has_git_repo, has_history) = {
                 let project_path = project::ProjectPath {
@@ -1137,6 +1200,38 @@ impl ProjectPanel {
                                 menu.action("Open in Default App", Box::new(OpenWithSystem))
                             })
                             .action("Open in Terminal", Box::new(OpenInTerminal))
+                            .when(is_markdown_file, |menu| {
+                                let preview_entity = entity.clone();
+                                let source_entity = entity.clone();
+                                let side_entity = entity.clone();
+                                menu.separator()
+                                    .item(ContextMenuEntry::new("Open Markdown Preview").handler(
+                                        move |_, cx| {
+                                            preview_entity.update(cx, |this, cx| {
+                                                this.open_markdown_preview_entry(
+                                                    entry_id, true, false, cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .item(ContextMenuEntry::new("Open Markdown Source").handler(
+                                        move |_, cx| {
+                                            source_entity.update(cx, |this, cx| {
+                                                this.open_entry(entry_id, true, false, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(
+                                        ContextMenuEntry::new("Open Markdown Preview to the Side")
+                                            .handler(move |_, cx| {
+                                                side_entity.update(cx, |this, cx| {
+                                                    this.open_markdown_preview_entry(
+                                                        entry_id, false, true, cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                            })
                             .when(is_dir, |menu| {
                                 menu.separator()
                                     .action("Find in Folder…", Box::new(NewSearchInDirectory))
@@ -1697,6 +1792,8 @@ impl ProjectPanel {
             if entry.is_file() {
                 if split_direction.is_some() {
                     self.split_entry(entry.id, allow_preview, split_direction, cx);
+                } else if Self::opens_markdown_preview_by_default(entry, cx) {
+                    self.open_markdown_preview_entry(entry.id, focus_opened_item, false, cx);
                 } else {
                     self.open_entry(entry.id, focus_opened_item, allow_preview, cx);
                 }
@@ -2016,6 +2113,27 @@ impl ProjectPanel {
             focus_opened_item,
             allow_preview,
         });
+    }
+
+    fn open_markdown_preview_entry(
+        &mut self,
+        entry_id: ProjectEntryId,
+        focus_preview: bool,
+        to_side: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(Event::OpenedMarkdownPreview {
+            entry_id,
+            focus_preview,
+            to_side,
+        });
+    }
+
+    fn opens_markdown_preview_by_default(entry: &Entry, cx: &App) -> bool {
+        entry.is_file()
+            && is_markdown_path(&entry.path)
+            && MarkdownPreviewSettings::get_global(cx).default_open_mode
+                == MarkdownDefaultOpenMode::Preview
     }
 
     fn split_entry(
@@ -5409,6 +5527,49 @@ impl ProjectPanel {
         let canonical_path = details.canonical_path.clone();
         let path_style = self.project.read(cx).path_style(cx);
         let path = details.path.clone();
+        let markdown_action_button = if kind.is_file() && is_markdown_path(&path) {
+            let opens_preview_by_default = MarkdownPreviewSettings::get_global(cx)
+                .default_open_mode
+                == MarkdownDefaultOpenMode::Preview;
+            let (id, icon, tooltip, opens_preview) = if opens_preview_by_default {
+                (
+                    ("open-markdown-source", entry_id.to_proto()),
+                    IconName::Pencil,
+                    "Open Markdown Source",
+                    false,
+                )
+            } else {
+                (
+                    ("open-markdown-preview", entry_id.to_proto()),
+                    IconName::Eye,
+                    "Open Markdown Preview",
+                    true,
+                )
+            };
+
+            Some(
+                div()
+                    .occlude()
+                    .child(
+                        IconButton::new(id, icon)
+                            .icon_size(IconSize::XSmall)
+                            .icon_color(Color::Muted)
+                            .tooltip(move |_, cx| Tooltip::simple(tooltip, cx))
+                            .on_click(cx.listener(move |project_panel, _, _, cx| {
+                                if opens_preview {
+                                    project_panel
+                                        .open_markdown_preview_entry(entry_id, true, false, cx);
+                                } else {
+                                    project_panel.open_entry(entry_id, true, false, cx);
+                                }
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let depth = details.depth;
         let worktree_id = details.worktree_id;
@@ -5828,7 +5989,27 @@ impl ProjectPanel {
                         let click_count = event.click_count();
                         let focus_opened_item = click_count > 1;
                         let allow_preview = preview_tabs_enabled && click_count == 1;
-                        project_panel.open_entry(entry_id, focus_opened_item, allow_preview, cx);
+                        if let Some(worktree) = project_panel
+                            .project
+                            .read(cx)
+                            .worktree_for_entry(entry_id, cx)
+                            && let Some(entry) = worktree.read(cx).entry_for_id(entry_id)
+                            && Self::opens_markdown_preview_by_default(entry, cx)
+                        {
+                            project_panel.open_markdown_preview_entry(
+                                entry_id,
+                                focus_opened_item,
+                                false,
+                                cx,
+                            );
+                        } else {
+                            project_panel.open_entry(
+                                entry_id,
+                                focus_opened_item,
+                                allow_preview,
+                                cx,
+                            );
+                        }
                     }
                 }),
             )
@@ -5844,7 +6025,8 @@ impl ProjectPanel {
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
+                            || git_indicator.is_some()
+                            || markdown_action_button.is_some(),
                         |this| {
                             let symlink_element = canonical_path.map(|path| {
                                 div()
@@ -5900,6 +6082,9 @@ impl ProjectPanel {
                                         };
 
                                         this.child(git_indicator)
+                                    })
+                                    .when_some(markdown_action_button, |this, button| {
+                                        this.child(button)
                                     })
                                     .when_some(symlink_element, |this, el| this.child(el))
                                     .into_any_element(),

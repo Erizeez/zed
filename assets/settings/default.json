@@ -106,6 +106,8 @@
   },
   // Markdown preview settings
   "markdown_preview": {
+    // Default open mode for Markdown files in panels: "source" or "preview".
+    "default_open_mode": "source",
     // Whether to limit the width of the rendered markdown content. When
     // enabled, content is constrained to `max_width` and centered
     // horizontally within the preview pane.

@@ -1177,6 +1177,10 @@ pub enum LineIndicatorFormat {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct MarkdownPreviewSettingsContent {
+    /// Default open mode for Markdown files in panels.
+    ///
+    /// Default: source
+    pub default_open_mode: Option<MarkdownDefaultOpenMode>,
     /// Whether to limit the width of the rendered markdown content. When
     /// enabled, content is constrained to `max_width` and centered
     /// horizontally within the preview pane, for optimal readability.
@@ -1188,6 +1192,29 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<f32>,
+}
+
+#[derive(
+    Default,
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownDefaultOpenMode {
+    /// Open Markdown files in source editors by default.
+    #[default]
+    Source,
+    /// Open Markdown files in Markdown Preview by default.
+    Preview,
 }
 
 /// The settings for the image viewer.

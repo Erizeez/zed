@@ -1,9 +1,11 @@
 use gpui::{Pixels, px};
-use settings::{RegisterSetting, Settings};
+use settings::{MarkdownDefaultOpenMode, RegisterSetting, Settings};
 
 /// The settings for the markdown preview.
 #[derive(Clone, Copy, Debug, Default, RegisterSetting)]
 pub struct MarkdownPreviewSettings {
+    /// The default open mode for Markdown files in panels.
+    pub default_open_mode: MarkdownDefaultOpenMode,
     /// The maximum width of the rendered markdown content, or `None` to render
     /// content edge to edge.
     pub max_width: Option<Pixels>,
@@ -17,6 +19,10 @@ impl Settings for MarkdownPreviewSettings {
         } else {
             None
         };
-        Self { max_width }
+        let default_open_mode = content.default_open_mode.unwrap_or_default();
+        Self {
+            default_open_mode,
+            max_width,
+        }
     }
 }

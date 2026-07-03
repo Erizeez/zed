@@ -36,9 +36,9 @@ use git::{
     ViewFile, parse_git_remote_url,
 };
 use gpui::{
-    AbsoluteLength, Action, Anchor, AsyncApp, AsyncWindowContext, Bounds, ClickEvent, DismissEvent,
-    Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent,
-    Point, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt, TextStyle,
+    AbsoluteLength, Action, Anchor, App, AsyncApp, AsyncWindowContext, Bounds, ClickEvent,
+    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, MouseButton,
+    MouseDownEvent, Point, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt, TextStyle,
     UniformListScrollHandle, WeakEntity, actions, anchored, deferred, point, size, uniform_list,
 };
 use itertools::Itertools;
@@ -46,6 +46,10 @@ use language::{Buffer, File};
 use language_model::{
     CompletionIntent, ConfiguredModel, Event as LanguageModelEvent, LanguageModelRegistry,
     LanguageModelRequest, LanguageModelRequestMessage, Role,
+};
+use markdown_preview::{
+    is_markdown_path, markdown_preview_settings::MarkdownPreviewSettings,
+    markdown_preview_view::MarkdownPreviewView,
 };
 use menu;
 use multi_buffer::ExcerptBoundaryInfo;
@@ -63,8 +67,8 @@ use prompt_store::RULES_FILE_NAMES;
 use proto::RpcError;
 use serde::{Deserialize, Serialize};
 use settings::{
-    GitPanelClickBehavior, GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore, StatusStyle,
-    update_settings_file,
+    GitPanelClickBehavior, GitPanelGroupBy, GitPanelSortBy, MarkdownDefaultOpenMode, Settings,
+    SettingsStore, StatusStyle, update_settings_file,
 };
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -1688,12 +1692,77 @@ impl GitPanel {
         });
     }
 
+    fn view_markdown_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        maybe!({
+            let entry = self.entries.get(self.selected_entry?)?.status_entry()?;
+            self.open_markdown_preview_for_entry(entry, false, window, cx)?;
+            Some(())
+        });
+    }
+
+    fn open_markdown_preview_for_entry(
+        &self,
+        entry: &GitStatusEntry,
+        focus_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
+        if !Self::can_preview_markdown_entry(entry) {
+            return None;
+        }
+
+        let project_path = self
+            .active_repository
+            .as_ref()?
+            .read(cx)
+            .repo_path_to_project_path(&entry.repo_path, cx)?;
+
+        self.workspace
+            .update(cx, |workspace, cx| {
+                MarkdownPreviewView::open_path(
+                    workspace,
+                    project_path,
+                    false,
+                    focus_preview,
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx);
+            })
+            .ok()?;
+
+        Some(())
+    }
+
+    fn can_preview_markdown_entry(entry: &GitStatusEntry) -> bool {
+        is_markdown_path(&entry.repo_path) && !entry.status.is_deleted()
+    }
+
+    fn opens_markdown_preview_by_default(entry: &GitStatusEntry, cx: &App) -> bool {
+        Self::can_preview_markdown_entry(entry)
+            && MarkdownPreviewSettings::get_global(cx).default_open_mode
+                == MarkdownDefaultOpenMode::Preview
+    }
+
     fn open_selected_entry_on_click(
         &mut self,
         secondary: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ix) = self.selected_entry
+            && let Some(entry) = self.entries.get(ix).and_then(|entry| entry.status_entry())
+            && Self::opens_markdown_preview_by_default(entry, cx)
+        {
+            if secondary {
+                self.open_diff(&Default::default(), window, cx);
+                self.focus_handle.focus(window, cx);
+            } else {
+                self.view_markdown_preview(window, cx);
+            }
+            return;
+        }
+
         let entry_primary_click_action =
             GitPanelSettings::get_global(cx).entry_primary_click_action;
         let action = match (entry_primary_click_action, secondary) {
@@ -7003,10 +7072,13 @@ impl GitPanel {
         } else {
             "Discard Changes"
         };
-        let context_menu = ContextMenu::build(window, cx, |context_menu, _, _| {
+        let can_preview_markdown = Self::can_preview_markdown_entry(entry);
+        let git_panel = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let context_menu = ContextMenu::build(window, cx, move |context_menu, _, _| {
             let is_created = entry.status.is_created();
             context_menu
-                .context(self.focus_handle.clone())
+                .context(focus_handle.clone())
                 .action(stage_title, ToggleStaged.boxed_clone())
                 .action(restore_title, git::RestoreFile::default().boxed_clone())
                 .separator()
@@ -7024,6 +7096,19 @@ impl GitPanel {
                 .action("Open Diff", menu::Confirm.boxed_clone())
                 .action("Open Diff (File)", menu::SecondaryConfirm.boxed_clone())
                 .action("View File", ViewFile.boxed_clone())
+                .when(can_preview_markdown, |context_menu| {
+                    let git_panel = git_panel.clone();
+                    context_menu.item(ContextMenuEntry::new("Open Markdown Preview").handler(
+                        move |window, cx| {
+                            git_panel
+                                .update(cx, |git_panel, cx| {
+                                    git_panel.selected_entry = Some(ix);
+                                    git_panel.view_markdown_preview(window, cx);
+                                })
+                                .ok();
+                        },
+                    ))
+                })
                 .when(!is_created, |context_menu| {
                     context_menu
                         .separator()
@@ -7180,6 +7265,48 @@ impl GitPanel {
             )
         };
 
+        let markdown_action_button = if is_markdown_path(&entry.repo_path) {
+            let opens_preview_by_default = MarkdownPreviewSettings::get_global(cx)
+                .default_open_mode
+                == MarkdownDefaultOpenMode::Preview;
+            let action = if opens_preview_by_default {
+                Some(("git-markdown-diff", IconName::Diff, "Open Diff", false))
+            } else if !is_deleted {
+                Some((
+                    "git-markdown-preview",
+                    IconName::Eye,
+                    "Open Markdown Preview",
+                    true,
+                ))
+            } else {
+                None
+            };
+
+            action.map(|(id, icon, tooltip, opens_preview)| {
+                div()
+                    .occlude()
+                    .child(
+                        IconButton::new((id, ix), icon)
+                            .icon_size(IconSize::XSmall)
+                            .icon_color(Color::Muted)
+                            .tooltip(move |_, cx| Tooltip::simple(tooltip, cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_entry = Some(ix);
+                                if opens_preview {
+                                    this.view_markdown_preview(window, cx);
+                                } else {
+                                    this.open_diff(&Default::default(), window, cx);
+                                    this.focus_handle.focus(window, cx);
+                                }
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+
         let name_row = h_flex()
             .min_w_0()
             .flex_1()
@@ -7250,6 +7377,7 @@ impl GitPanel {
                     ))
                 })
             })
+            .when_some(markdown_action_button, |el, button| el.child(button))
             .child(
                 div()
                     .id(checkbox_wrapper_id)

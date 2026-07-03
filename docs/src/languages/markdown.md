@@ -26,6 +26,20 @@ def fib(n):
 
 ## Configuration
 
+### Preview Open Mode
+
+By default, Markdown files opened from the Project Panel or Git Panel open in a source editor. To open Markdown files in Markdown Preview from those panels by default, set:
+
+```json [settings]
+{
+  "markdown_preview": {
+    "default_open_mode": "preview"
+  }
+}
+```
+
+Markdown file rows in those panels also expose a quick action for the alternate behavior.
+
 ### Format
 
 Zed supports using Prettier to automatically re-format Markdown documents. You can trigger this manually via the {#action editor::Format} action or via the {#kb editor::Format} keyboard shortcut. Alternately, you can enable format on save.

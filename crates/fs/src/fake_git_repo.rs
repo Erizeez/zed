@@ -79,6 +79,8 @@ pub struct FakeGitRepositoryState {
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
+    pub checkout_file_calls: Vec<Vec<RepoPath>>,
+    pub status_path_calls: Vec<Vec<RepoPath>>,
 }
 
 impl FakeGitRepositoryState {
@@ -104,6 +106,8 @@ impl FakeGitRepositoryState {
             commit_data: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
+            checkout_file_calls: Default::default(),
+            status_path_calls: Default::default(),
         }
     }
 }
@@ -327,11 +331,57 @@ impl GitRepository for FakeGitRepository {
 
     fn checkout_files(
         &self,
-        _commit: String,
-        _paths: Vec<RepoPath>,
+        commit: String,
+        paths: Vec<RepoPath>,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        unimplemented!()
+        let fs = self.fs.clone();
+        let executor = self.executor.clone();
+        let dot_git_path = self.dot_git_path.clone();
+        let workdir_path = self.dot_git_path.parent().unwrap().to_path_buf();
+
+        async move {
+            executor.simulate_random_delay().await;
+            anyhow::ensure!(
+                commit == "HEAD",
+                "fake git only supports checkout from HEAD"
+            );
+
+            let checkout_file_paths = paths.clone();
+            let worktree_updates = fs.with_git_state(&dot_git_path, true, move |state| {
+                state.checkout_file_calls.push(checkout_file_paths.clone());
+                let mut updates = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let content = state.head_contents.get(&path).cloned();
+                    if let Some(content) = &content {
+                        state.index_contents.insert(path.clone(), content.clone());
+                    } else {
+                        state.index_contents.remove(&path);
+                    }
+                    updates.push((path, content));
+                }
+                updates
+            })?;
+
+            for (path, content) in worktree_updates {
+                let abs_path = workdir_path.join(path.as_std_path());
+                if let Some(content) = content {
+                    fs.write_file_internal(abs_path, content.into_bytes(), false)?;
+                } else {
+                    fs.remove_file(
+                        &abs_path,
+                        RemoveOptions {
+                            recursive: false,
+                            ignore_if_not_exists: true,
+                        },
+                    )
+                    .await?;
+                }
+            }
+
+            Ok(())
+        }
+        .boxed()
     }
 
     fn path(&self) -> PathBuf {
@@ -390,7 +440,9 @@ impl GitRepository for FakeGitRepository {
             })
             .collect();
 
+        let status_path_call = path_prefixes.to_vec();
         let result = self.fs.with_git_state(&self.dot_git_path, false, |state| {
+            state.status_path_calls.push(status_path_call);
             let mut entries = Vec::new();
             let paths = state
                 .head_contents

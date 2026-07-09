@@ -1925,15 +1925,14 @@ impl GitPanel {
                 .read(cx)
                 .repo_path_to_project_path(&entry.repo_path, cx)?;
             let workspace = self.workspace.clone();
-
-            if entry.status.staging().has_staged() {
-                self.change_file_stage(false, vec![entry.clone()], cx);
-            }
             let filename = path.path.file_name()?.to_string();
 
             if !entry.status.is_created() {
-                self.perform_checkout(vec![entry.clone()], window, cx);
+                self.discard_tracked_entries(vec![entry.clone()], window, cx);
             } else {
+                if entry.status.staging().has_staged() {
+                    self.change_file_stage(false, vec![entry.clone()], cx);
+                }
                 let prompt = prompt(&format!("Trash {}?", filename), None, window, cx);
                 cx.spawn_in(window, async move |_, cx| {
                     match prompt.await? {
@@ -1961,19 +1960,34 @@ impl GitPanel {
         });
     }
 
-    fn perform_checkout(
+    fn discard_tracked_entries(
         &mut self,
         entries: Vec<GitStatusEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if entries.is_empty() {
+            return;
+        }
+
         let workspace = self.workspace.clone();
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
 
+        let staged_paths = entries
+            .iter()
+            .filter(|entry| entry.status.staging().has_staged())
+            .map(|entry| entry.repo_path.clone())
+            .collect::<Vec<_>>();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let tasks: Vec<_> = workspace.update(cx, |workspace, cx| {
+            if !staged_paths.is_empty() {
+                let unstage_task =
+                    active_repository.update(cx, |repo, cx| repo.unstage_entries(staged_paths, cx));
+                unstage_task.await?;
+            }
+
+            let open_buffer_tasks: Vec<_> = workspace.update(cx, |workspace, cx| {
                 workspace.project().update(cx, |project, cx| {
                     entries
                         .iter()
@@ -1987,26 +2001,20 @@ impl GitPanel {
                 })
             })?;
 
-            let buffers = futures::future::join_all(tasks).await;
+            let buffers = futures::future::join_all(open_buffer_tasks).await;
 
-            this.update_in(cx, |this, window, cx| {
-                let task = active_repository.update(cx, |repo, cx| {
+            if !entries.is_empty() {
+                let checkout_task = active_repository.update(cx, |repo, cx| {
                     repo.checkout_files(
                         "HEAD",
-                        entries
-                            .into_iter()
-                            .map(|entries| entries.repo_path)
-                            .collect(),
+                        entries.into_iter().map(|entry| entry.repo_path).collect(),
                         cx,
                     )
                 });
-                this.update_visible_entries(window, cx);
-                cx.notify();
-                task
-            })?
-            .await?;
+                checkout_task.await?;
+            }
 
-            let tasks: Vec<_> = cx.update(|_, cx| {
+            let reload_tasks: Vec<_> = cx.update(|_, cx| {
                 buffers
                     .iter()
                     .filter_map(|buffer| {
@@ -2017,7 +2025,13 @@ impl GitPanel {
                     .collect()
             })?;
 
-            futures::future::join_all(tasks).await;
+            futures::future::join_all(reload_tasks).await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.refresh_git_status(window, cx);
+                this.update_visible_entries(window, cx);
+                cx.notify();
+            })?;
 
             Ok(())
         });
@@ -2027,8 +2041,12 @@ impl GitPanel {
 
             this.update_in(cx, |this, window, cx| {
                 if let Err(err) = result {
+                    // A failure may have left the repository in a partial state
+                    // (e.g. entries unstaged but not checked out). Refresh so the
+                    // panel reflects what's actually on disk.
+                    this.refresh_git_status(window, cx);
                     this.update_visible_entries(window, cx);
-                    this.show_error_toast("checkout", err, cx);
+                    this.show_error_toast("discard changes", err, cx);
                 }
             })
             .ok();
@@ -2079,7 +2097,7 @@ impl GitPanel {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
                 this.update_in(cx, |this, window, cx| {
-                    this.perform_checkout(entries, window, cx);
+                    this.discard_tracked_entries(entries, window, cx);
                 })
                 .ok();
             }
@@ -4776,6 +4794,29 @@ impl GitPanel {
             .anchor(Anchor::TopRight)
     }
 
+    fn render_refresh_git_status_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        IconButton::new("refresh-git-status", IconName::RotateCcw)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text("Refresh Git Status"))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.refresh_git_status(window, cx);
+            }))
+    }
+
+    fn refresh_git_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_repository) = self.active_repository.clone() else {
+            return;
+        };
+
+        let refresh_task = active_repository.update(cx, |repository, cx| {
+            repository.refresh_status(Vec::new(), cx)
+        });
+        cx.spawn_in(window, async move |_, _cx| {
+            refresh_task.await.log_err();
+        })
+        .detach();
+    }
+
     pub(crate) fn render_generate_commit_message_button(
         &self,
         cx: &Context<Self>,
@@ -5387,8 +5428,6 @@ impl GitPanel {
         };
 
         let more_menu = {
-            let git_panel = git_panel.clone();
-            let repo = repo.clone();
             PopoverMenu::new(ElementId::Name(
                 format!("repository-tree-menu-{}", row_id.0).into(),
             ))
@@ -5477,7 +5516,7 @@ impl GitPanel {
                             .disabled(!can_remote || !has_write_access)
                             .handler({
                                 let repo = repo_for_rebase.clone();
-                                let git_panel = git_panel_for_rebase.clone();
+                                let git_panel = git_panel_for_rebase;
                                 move |window, cx| {
                                     git_panel
                                         .update(cx, |git_panel, cx| {
@@ -5682,6 +5721,7 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .child(self.render_refresh_git_status_button(cx))
                         .child(self.render_view_options_menu("view_options_menu"))
                         .child(self.render_git_changes_actions_button(cx)),
                 ),
@@ -9271,6 +9311,116 @@ mod tests {
         assert_eq!(
             message,
             "Are you sure you want to discard changes to `__somefile__`?"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_restore_tracked_files_discards_submodule_entries(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file.txt": "dirty\n",
+                "vendor": {
+                    "submodule": {
+                        ".git": {},
+                        "inside.txt": "dirty submodule\n",
+                    }
+                },
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("file.txt", "clean\n".into()),
+                ("vendor/submodule", "submodule-head\n".into()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.executor().run_until_parked();
+
+        let parent_repo = project
+            .read_with(&cx, |project, cx| {
+                project
+                    .git_store()
+                    .read(cx)
+                    .repositories()
+                    .values()
+                    .find(|repo| {
+                        repo.read(cx).work_directory_abs_path.as_ref()
+                            == Path::new(path!("/project"))
+                    })
+                    .cloned()
+            })
+            .expect("parent repository should be loaded");
+        let panel = workspace.update_in(&mut cx, GitPanel::new);
+        await_git_panel_entries(&panel, &mut cx).await;
+
+        let submodule_path = repo_path("vendor/submodule");
+        cx.update(|_window, cx| {
+            parent_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        });
+        panel.update_in(&mut cx, |panel, _window, _cx| {
+            panel.active_repository = Some(parent_repo.clone());
+            panel.entries = vec![
+                GitListEntry::Status(GitStatusEntry {
+                    repo_path: repo_path("file.txt"),
+                    status: StatusCode::Modified.worktree(),
+                    staging: StageStatus::Unstaged,
+                    diff_stat: None,
+                }),
+                GitListEntry::Status(GitStatusEntry {
+                    repo_path: submodule_path.clone(),
+                    status: StatusCode::Modified.worktree(),
+                    staging: StageStatus::Unstaged,
+                    diff_stat: None,
+                }),
+            ];
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.restore_tracked_files(&RestoreTrackedFiles, window, cx);
+        });
+        let (message, details) = cx
+            .pending_prompt()
+            .expect("bulk discard should show a confirmation prompt");
+        assert_eq!(message, "Discard changes to these files?");
+        assert_eq!(details, "file.txt\nsubmodule");
+
+        cx.simulate_prompt_answer("Restore Tracked Files");
+        cx.executor().run_until_parked();
+
+        let checkout_file_calls = fs
+            .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                state.checkout_file_calls.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            checkout_file_calls,
+            vec![vec![repo_path("file.txt"), submodule_path]]
         );
     }
 

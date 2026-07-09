@@ -13051,6 +13051,45 @@ async fn test_git_worktrees_and_submodules(cx: &mut gpui::TestAppContext) {
             StatusCode::Modified.worktree(),
         );
     });
+
+    let parent_repo = project.update(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .find(|repo| {
+                repo.read(cx).work_directory_abs_path.as_ref() == Path::new(path!("/project"))
+            })
+            .unwrap()
+            .clone()
+    });
+    fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+        state.status_path_calls.clear();
+    })
+    .unwrap();
+    fs.with_git_state(
+        path!("/project/subdir/some-submodule/.git").as_ref(),
+        true,
+        |state| {
+            state.refs.insert("HEAD".into(), "submodule-head-2".into());
+        },
+    )
+    .unwrap();
+    cx.run_until_parked();
+    let parent_barrier = parent_repo.update(cx, |repo, _| repo.barrier());
+    parent_barrier.await.unwrap();
+    cx.run_until_parked();
+
+    let status_path_calls = fs
+        .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            state.status_path_calls.clone()
+        })
+        .unwrap();
+    assert!(
+        status_path_calls
+            .iter()
+            .any(|paths| paths == &vec![repo_path("subdir/some-submodule")]),
+        "submodule HEAD changes should refresh the parent repository's submodule entry, got {status_path_calls:?}"
+    );
 }
 
 #[gpui::test]

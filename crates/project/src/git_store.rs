@@ -706,6 +706,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_get_head_sha);
         client.add_entity_request_handler(Self::handle_edit_ref);
         client.add_entity_request_handler(Self::handle_repair_worktrees);
+        client.add_entity_request_handler(Self::handle_refresh_status);
         client.add_entity_request_handler(Self::handle_get_commit_data);
         client.add_entity_stream_request_handler(Self::handle_get_initial_graph_data);
         client.add_entity_stream_request_handler(Self::handle_search_commits);
@@ -1636,6 +1637,15 @@ impl GitStore {
         }
     }
 
+    fn downstream_updates_tx(&self) -> Option<mpsc::UnboundedSender<DownstreamUpdate>> {
+        match &self.state {
+            GitStoreState::Local { downstream, .. } => {
+                downstream.as_ref().map(|state| state.updates_tx.clone())
+            }
+            GitStoreState::Remote { .. } => None,
+        }
+    }
+
     fn upstream_client(&self) -> Option<AnyProtoClient> {
         match &self.state {
             GitStoreState::Local { .. } => None,
@@ -1752,6 +1762,13 @@ impl GitStore {
         event: &RepositoryEvent,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, RepositoryEvent::HeadChanged)
+            && let Some((parent_repo, submodule_path)) =
+                self.parent_repository_for_submodule(&repo, cx)
+        {
+            self.refresh_parent_status_for_submodule(parent_repo, submodule_path, cx);
+        }
+
         let id = repo.read(cx).id;
         let repo_snapshot = repo.read(cx).snapshot.clone();
         for (buffer_id, diff) in self.diffs.iter() {
@@ -1784,6 +1801,63 @@ impl GitStore {
             event.clone(),
             self.active_repo_id == Some(id),
         ))
+    }
+
+    fn parent_repository_for_submodule(
+        &self,
+        submodule_repo: &Entity<Repository>,
+        cx: &App,
+    ) -> Option<(Entity<Repository>, RepoPath)> {
+        let submodule_repo = submodule_repo.read(cx);
+        if submodule_repo.snapshot.is_linked_worktree() {
+            return None;
+        }
+
+        let submodule_id = submodule_repo.id;
+        let submodule_work_directory = submodule_repo.work_directory_abs_path.clone();
+
+        self.repositories
+            .values()
+            .filter_map(|repository| {
+                let parent_repo = repository.read(cx);
+                if parent_repo.id == submodule_id
+                    || !submodule_work_directory
+                        .starts_with(parent_repo.work_directory_abs_path.as_ref())
+                {
+                    return None;
+                }
+
+                let repo_path = parent_repo
+                    .snapshot
+                    .abs_path_to_repo_path(&submodule_work_directory)?;
+                Some((
+                    parent_repo.work_directory_abs_path.as_os_str().len(),
+                    repository.clone(),
+                    repo_path,
+                ))
+            })
+            .max_by_key(|(path_len, _, _)| *path_len)
+            .map(|(_, repository, repo_path)| (repository, repo_path))
+    }
+
+    fn refresh_parent_status_for_submodule(
+        &self,
+        parent_repo: Entity<Repository>,
+        submodule_path: RepoPath,
+        cx: &mut Context<Self>,
+    ) {
+        // Deferred so we don't update the parent repository while still inside
+        // the child's `on_repository_event` callback, which would borrow the
+        // GitStore mutably for a second time.
+        cx.defer(move |cx| {
+            let refresh_task = parent_repo.update(cx, |parent_repo, cx| {
+                parent_repo.refresh_status(vec![submodule_path], cx)
+            });
+            cx.spawn(async move |_| {
+                refresh_task.await.log_err();
+            })
+            .detach();
+        })
     }
 
     fn on_jobs_updated(&mut self, _: Entity<Repository>, _: &JobsUpdated, cx: &mut Context<Self>) {
@@ -3130,6 +3204,29 @@ impl GitStore {
                 repository_handle.repair_worktrees()
             })
             .await??;
+
+        Ok(proto::Ack {})
+    }
+
+    async fn handle_refresh_status(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GitRefreshStatus>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let paths = envelope
+            .payload
+            .paths
+            .iter()
+            .map(|path| RepoPath::from_proto(path))
+            .collect::<Result<Vec<_>>>()?;
+
+        repository_handle
+            .update(&mut cx, |repository_handle, cx| {
+                repository_handle.refresh_status(paths, cx)
+            })
+            .await?;
 
         Ok(proto::Ack {})
     }
@@ -5384,6 +5481,51 @@ impl Repository {
 
     pub fn cached_status(&self) -> impl '_ + Iterator<Item = StatusEntry> {
         self.snapshot.status()
+    }
+
+    pub fn refresh_status(
+        &mut self,
+        paths: Vec<RepoPath>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(git_store) = self.git_store.upgrade() else {
+            return Task::ready(Ok(()));
+        };
+        let (is_local, updates_tx) = {
+            let git_store = git_store.read(cx);
+            (git_store.is_local(), git_store.downstream_updates_tx())
+        };
+
+        if is_local {
+            if paths.is_empty() {
+                self.schedule_scan(updates_tx, cx);
+            } else {
+                self.paths_changed(paths, updates_tx, cx);
+            }
+            return Task::ready(Ok(()));
+        }
+
+        let id = self.id;
+        let request_paths = paths
+            .into_iter()
+            .map(|path| path.to_proto())
+            .collect::<Vec<_>>();
+        let rx = self.send_job("refresh_status", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(_) => Ok(()),
+                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    client
+                        .request(proto::GitRefreshStatus {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            paths: request_paths,
+                        })
+                        .await?;
+                    Ok(())
+                }
+            }
+        });
+        cx.spawn(|_, _: &mut AsyncApp| async move { rx.await? })
     }
 
     pub fn diff_stat_for_path(&self, path: &RepoPath) -> Option<DiffStat> {

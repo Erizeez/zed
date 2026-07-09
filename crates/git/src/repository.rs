@@ -1139,6 +1139,51 @@ impl std::fmt::Debug for dyn GitRepository {
     }
 }
 
+/// Returns the subset of `paths` that point at submodule gitlinks (mode `160000`)
+/// in the index. `git checkout HEAD -- <path>` does not reset a submodule's
+/// working copy, so callers must route those paths through `git submodule update`
+/// instead.
+async fn submodule_paths(
+    git: &GitBinary,
+    paths: &[RepoPath],
+) -> Result<HashSet<RepoPath>> {
+    let output = git
+        .build_command(&["ls-files", "--stage", "-z", "--"])
+        .args(paths.iter().map(|path| path.as_unix_str()))
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Failed to list index entries:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // `git ls-files --stage -z` emits records separated by NUL, each formatted as
+    // `<mode> <object> <stage>\t<path>`. A gitlink (submodule) has mode `160000`.
+    let mut submodules = HashSet::default();
+    for record in output.stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let header_end = match record.iter().position(|&byte| byte == b'\t') {
+            Some(index) => index,
+            None => continue,
+        };
+        let (header, path_bytes) = record.split_at(header_end);
+        let path = path_bytes.strip_prefix(b"\t").unwrap_or(&[]);
+        let mut fields = header.split(|&byte| byte == b' ');
+        if fields.next() == Some(b"160000") {
+            if let Ok(path_str) = std::str::from_utf8(path) {
+                if let Ok(repo_path) = RepoPath::new(path_str) {
+                    submodules.insert(repo_path);
+                }
+            }
+        }
+    }
+
+    Ok(submodules)
+}
+
 pub struct RealGitRepository {
     pub git_dir: PathBuf,
     pub common_dir: PathBuf,
@@ -1569,17 +1614,50 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
-            let output = git
-                .build_command(&["checkout", &commit, "--"])
-                .envs(env.iter())
-                .args(paths.iter().map(|path| path.as_unix_str()))
-                .output()
-                .await?;
-            anyhow::ensure!(
-                output.status.success(),
-                "Failed to checkout files:\n{}",
-                String::from_utf8_lossy(&output.stderr),
-            );
+            // `git checkout HEAD -- <submodule>` only touches the gitlink entry in
+            // the index and does not move the submodule's working copy back to the
+            // commit recorded by the parent. When checking out HEAD, detect
+            // submodule gitlinks and route them through `git submodule update` so
+            // discarding changes actually resets the submodule. This is only
+            // meaningful for HEAD: `git submodule update` has no target commit to
+            // reset to for an arbitrary ref.
+            let submodule_paths = if commit == "HEAD" {
+                submodule_paths(&git, &paths).await?
+            } else {
+                HashSet::default()
+            };
+
+            let checkout_paths: Vec<&RepoPath> =
+                paths.iter().filter(|p| !submodule_paths.contains(*p)).collect();
+
+            if !checkout_paths.is_empty() {
+                let output = git
+                    .build_command(&["checkout", &commit, "--"])
+                    .envs(env.iter())
+                    .args(checkout_paths.iter().map(|path| path.as_unix_str()))
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to checkout files:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+
+            if !submodule_paths.is_empty() {
+                let output = git
+                    .build_command(&["submodule", "update", "--"])
+                    .envs(env.iter())
+                    .args(submodule_paths.iter().map(|path| path.as_unix_str()))
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to update submodules:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+
             Ok(())
         }
         .boxed()

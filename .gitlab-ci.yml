@@ -1,0 +1,78 @@
+stages: [build]
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG          # 打 tag 构建全部产物
+    - if: $CI_MERGE_REQUEST_IID   # MR 只跑 Linux 服务端（轻量验证回归）
+
+variables:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: "always"
+  RUST_BACKTRACE: "1"
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+  RUSTUP_HOME: "$CI_PROJECT_DIR/.rustup-home"
+
+# ======================= macOS（客户端 + macOS 服务端）=======================
+# bundle-mac 同次构建既出 .dmg 客户端，又出 zed-remote-server-macos 服务端（远程连别的 Mac）。
+# 未签名：MACOS_CERTIFICATE* 缺失时 bundle-mac 自动回退 ad-hoc 签名（codesign --sign -）。
+build:macos:
+  stage: build
+  tags: [macos]
+  timeout: 2h
+  rules:
+    - if: $CI_COMMIT_TAG
+  before_script:
+    - export REAL_HOME="$(eval echo ~)"
+    - export CARGO_HOME="$REAL_HOME/.cargo" RUSTUP_HOME="$REAL_HOME/.rustup"
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - |
+      if ! command -v cargo >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+      fi
+  script:
+    - mkdir -p ../.cargo && cp .cargo/ci-config.toml ../.cargo/config.toml
+    - ./script/bundle-mac aarch64-apple-darwin
+  after_script:
+    - rm -rf ../.cargo
+
+# ======================= Windows（客户端 + Windows 服务端）===================
+# 置空 $env:CI 让 bundle-windows.ps1 走「跳过签名」分支：
+# 否则 CheckEnvironmentVariables 因缺 Azure 签名 secrets 直接 exit 1。
+build:windows:
+  stage: build
+  tags: [windows]
+  timeout: 2h
+  rules:
+    - if: $CI_COMMIT_TAG
+  before_script:
+    - '$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"; if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Invoke-WebRequest -Uri "https://win.rustup.rs/x86_64" -OutFile "$env:TEMP\rustup-init.exe"; & "$env:TEMP\rustup-init.exe" -y }'
+  script:
+    - '$env:CI = $null; script/bundle-windows.ps1 -Architecture x86_64'
+
+# ======================= Linux 服务端（docker executor）=======================
+# 只编 remote_server（静态 musl），不拉桌面 GUI 依赖。
+# 第二个 cargo 调用 + musl target，避免 feature unification 污染。
+# Linux runner 是 docker executor，用 ubuntu 镜像提供 apt 环境。
+build:linux:
+  stage: build
+  tags: [linux, docker-exec]
+  image: ubuntu:22.04
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_MERGE_REQUEST_IID
+  variables:
+    DEBIAN_FRONTEND: "noninteractive"
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends clang cmake make llvm musl-tools curl ca-certificates binutils
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+    - source "$CARGO_HOME/env"
+    - rustup target add x86_64-unknown-linux-musl
+  script:
+    - mkdir -p ../.cargo && cp .cargo/ci-config.toml ../.cargo/config.toml
+    - RUSTFLAGS="-C target-feature=+crt-static"
+      cargo build --release --target x86_64-unknown-linux-musl --package remote_server
+    - strip target/x86_64-unknown-linux-musl/release/remote_server
+    - gzip -f --stdout --best target/x86_64-unknown-linux-musl/release/remote_server
+        > target/zed-remote-server-linux-x86_64.gz
+  after_script:
+    - rm -rf ../.cargo
